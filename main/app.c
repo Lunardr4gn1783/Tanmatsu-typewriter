@@ -2,6 +2,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include "bsp/device.h"
 #include "bsp/input.h"
 #include "esp_system.h"
@@ -9,12 +10,15 @@
 #include "theme.h"
 #include "renderer.h"
 #include "layout.h"
+#include "esp_timer.h"
 
-/* Available editor font sizes to cycle through */
-static const int font_sizes[] = {12, 16, 20, 24, 32};
-static const int FONT_SIZE_COUNT = sizeof(font_sizes) / sizeof(font_sizes[0]);
+/* Editor font sizes are per-font (see renderer.c); cycle_font_size()
+ * queries the list for the currently active font from the renderer. */
 
 #define SETTINGS_NVS_NAMESPACE "typewriter"
+
+/* How long a transient error stays in the editor header. */
+#define ERROR_DISPLAY_US (6 * 1000 * 1000)
 
 static void settings_save(void)
 {
@@ -41,15 +45,7 @@ static void settings_load(void)
 
         if (nvs_get_i32(handle, "font_size", &fs) == ESP_OK)
         {
-            /* Only accept values from the known list */
-            for (int i = 0; i < FONT_SIZE_COUNT; i++)
-            {
-                if (font_sizes[i] == (int)fs)
-                {
-                    app.font_size = (int)fs;
-                    break;
-                }
-            }
+            app.font_size = (int) fs;
         }
 
         if (nvs_get_u8(handle, "autocap", &ac) == ESP_OK)
@@ -69,6 +65,10 @@ static void settings_load(void)
             app.font_index = (int)fo;
         }
 
+        /* Snap to the closest size the selected font renders
+         * efficiently (also migrates sizes stored by older versions) */
+        app.font_size = renderer_snap_font_size(app.font_index, app.font_size);
+
         uint8_t ww = 0;
         if (nvs_get_u8(handle, "wrap", &ww) == ESP_OK)
         {
@@ -81,17 +81,29 @@ static void settings_load(void)
 
 static void cycle_font_size(int direction)
 {
+    int count = 0;
+    const int *sizes = renderer_font_sizes(app.font_index, &count);
+
     int index = 0;
-    for (int i = 0; i < FONT_SIZE_COUNT; i++)
+    for (int i = 0; i < count; i++)
     {
-        if (font_sizes[i] == app.font_size)
+        if (sizes[i] == app.font_size)
         {
             index = i;
             break;
         }
     }
-    index = (index + direction + FONT_SIZE_COUNT) % FONT_SIZE_COUNT;
-    app.font_size = font_sizes[index];
+
+    index = (index + direction + count) % count;
+    app.font_size = sizes[index];
+}
+
+/* Switch to the previous/next editor font, keeping the text size as
+ * close as possible by snapping it to the new font's size list. */
+static void cycle_font(int direction)
+{
+    app.font_index = (app.font_index + EDITOR_FONT_COUNT + direction) % EDITOR_FONT_COUNT;
+    app.font_size = renderer_snap_font_size(app.font_index, app.font_size);
 }
 
 /* Secure memory clearing that won't be optimized away */
@@ -102,6 +114,48 @@ static void secure_zero(void *ptr, size_t len)
 }
 
 AppContext app;
+
+static int64_t error_until_us = 0;
+
+void app_set_error(const char *fmt, ...)
+{
+    va_list args;
+    va_start(args, fmt);
+    vsnprintf(app.error_msg, sizeof(app.error_msg), fmt, args);
+    va_end(args);
+
+    app.error_active = true;
+    error_until_us = esp_timer_get_time() + ERROR_DISPLAY_US;
+}
+
+void app_clear_error(void)
+{
+    app.error_active = false;
+    app.error_msg[0] = '\0';
+    error_until_us = 0;
+}
+
+bool app_error_tick(void)
+{
+    if (!app.error_active) return false;
+    if (esp_timer_get_time() < error_until_us) return false;
+
+    app_clear_error();
+    return true;
+}
+
+/* Surface filesystem failures in the header instead of only in logs. */
+static void report_fs_result(bool ok, const char *action)
+{
+    if (ok)
+    {
+        app_clear_error();
+    }
+    else
+    {
+        app_set_error("%s failed", action);
+    }
+}
 
 void app_init(void)
 {
@@ -117,7 +171,7 @@ void app_init(void)
     app.prev_browser_scroll = 0;
 
     /* Setting defaults: normal size, auto-capitalize OFF, dark theme */
-    app.font_size = 16;
+    app.font_size = renderer_snap_font_size(0, 16);
     app.auto_capitalize = false;
     app.theme_index = 0;
     app.font_index = 0;
@@ -194,7 +248,12 @@ void app_handle_shortcut(char key)
         case 'v': /* Paste */
             if (clipboard_length > 0)
             {
-                editor_insert_text(&app.editor, clipboard, clipboard_length);
+                size_t inserted = editor_insert_text(
+                    &app.editor, clipboard, clipboard_length);
+                if (inserted < clipboard_length)
+                {
+                    app_set_error("Paste truncated - buffer full");
+                }
                 app.redraw_request = REDRAW_FULL;
             }
             break;
@@ -203,21 +262,55 @@ void app_handle_shortcut(char key)
 
 void app_handle_char(char key)
 {
+    /* Report keys the BSP delivered but the editor cannot represent
+     * before any state-specific handling swallows them silently. */
+    unsigned char raw = (unsigned char) key;
+    if (raw != '\b' && raw != '\t' && raw != '\n' &&
+        (raw < 32 || raw > 126))
+    {
+        app_set_error("Unrecognized character 0x%02X", (unsigned) raw);
+        app.redraw_request = REDRAW_FULL;
+        return;
+    }
+
     if (app.state == APP_STATE_EDITOR)
     {
         bool had_selection = app.editor.sel_active;
 
         if (key == '\b') 
         {
+            /* Removing a newline (or a selection) reshapes the line
+             * layout, so the fast single-row redraw would leave the old
+             * row — including its cursor — painted on screen. */
+            bool structural = app.editor.sel_active ||
+                (app.editor.cursor > 0 &&
+                 app.editor.text[app.editor.cursor - 1] == '\n');
+
             editor_backspace(&app.editor);
-            app.redraw_request = REDRAW_LINE;
+            app.redraw_request = structural ? REDRAW_FULL : REDRAW_LINE;
         } 
         else if (key == '\t')
         {
+            bool inserted_all = true;
             for (int i = 0; i < TAB_WIDTH; i++)
-                editor_insert(&app.editor, ' ');
-            app.redraw_request = REDRAW_LINE;
-        }
+            {
+                if (!editor_insert(&app.editor, ' '))
+                {
+                    inserted_all = false;
+                    break;
+                }
+            }
+
+            if (inserted_all)
+            {
+                app.redraw_request = REDRAW_LINE;
+            }
+            else
+            {
+                app_set_error("Text buffer full");
+                app.redraw_request = REDRAW_FULL;
+            }
+        } 
         else 
         {
             /* Auto-capitalize: uppercase the first letter of a sentence */
@@ -248,8 +341,15 @@ void app_handle_char(char key)
                 }
             }
 
-            editor_insert(&app.editor, key);
-            app.redraw_request = had_selection ? REDRAW_FULL : REDRAW_LINE;
+            if (!editor_insert(&app.editor, key))
+            {
+                app_set_error("Text buffer full");
+                app.redraw_request = REDRAW_FULL;
+            }
+            else
+            {
+                app.redraw_request = had_selection ? REDRAW_FULL : REDRAW_LINE;
+            }
         }
     }
     else if (app.state == APP_STATE_SAVE_AS)
@@ -263,7 +363,12 @@ void app_handle_char(char key)
                 app.redraw_request = REDRAW_FULL;
             }
         } 
-        else if (key >= 32 && key <= 126 && key != '/') 
+        else if (key == '/')
+        {
+            app_set_error("'/' not allowed in a filename");
+            app.redraw_request = REDRAW_FULL;
+        }
+        else if (key >= 32 && key <= 126) 
         {
             if (app.prompt_cursor < sizeof(app.prompt_buffer) - 1) 
             {
@@ -395,7 +500,10 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
             } 
             else if (nav_key == BSP_INPUT_NAVIGATION_KEY_RETURN)
             {
-                editor_insert(&app.editor, '\n');
+                if (!editor_insert(&app.editor, '\n'))
+                {
+                    app_set_error("Text buffer full");
+                }
                 app.redraw_request = REDRAW_FULL;
             }
             else if (nav_key == BSP_INPUT_NAVIGATION_KEY_LEFT)
@@ -433,7 +541,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                 if (strlen(app.filesystem.active_file) > 0) 
                 {
                     app.filesystem.file_offset += PAGE_SIZE;
-                    filesystem_load_file(&app.filesystem, &app.editor);
+                    report_fs_result(
+                        filesystem_load_file(&app.filesystem, &app.editor),
+                        "Page load");
                     app.redraw_request = REDRAW_FULL;
                 }
             }
@@ -446,7 +556,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                     } else {
                         app.filesystem.file_offset = 0;
                     }
-                    filesystem_load_file(&app.filesystem, &app.editor);
+                    report_fs_result(
+                        filesystem_load_file(&app.filesystem, &app.editor),
+                        "Page load");
                     app.redraw_request = REDRAW_FULL;
                 }
             }
@@ -488,7 +600,7 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                 }
                 else if (app.menu_selected == 7) // Font
                 {
-                    app.font_index = (app.font_index + EDITOR_FONT_COUNT - 1) % EDITOR_FONT_COUNT;
+                    cycle_font(-1);
                     settings_save();
                     app.redraw_request = REDRAW_FULL;
                 }
@@ -505,7 +617,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                 {
                     case 0: // Save (Overwrite)
                         app.filesystem.save_mode = true;
-                        filesystem_load_directory(&app.filesystem, &app.browser);
+                        report_fs_result(
+                            filesystem_load_directory(&app.filesystem, &app.browser),
+                            "Directory open");
                         app.state = APP_STATE_BROWSER;
                         break;
                     case 1: // Save As... (New File)
@@ -521,7 +635,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                     case 3: // Load Text
                         app.filesystem.save_mode = false;
                         app.filesystem.hex_mode = false;
-                        filesystem_load_directory(&app.filesystem, &app.browser);
+                        report_fs_result(
+                            filesystem_load_directory(&app.filesystem, &app.browser),
+                            "Directory open");
                         app.state = APP_STATE_BROWSER;
                         break;
                     case 4: // Load Encrypted
@@ -530,21 +646,25 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                         app.is_saving_encrypted = false;
                         app.is_loading_encrypted = true;
                         
-                        filesystem_load_directory(&app.filesystem, &app.browser);
+                        report_fs_result(
+                            filesystem_load_directory(&app.filesystem, &app.browser),
+                            "Directory open");
                         app.state = APP_STATE_BROWSER;
                         break;
                     case 5: // Load Hex
                         app.filesystem.save_mode = false;
                         app.filesystem.hex_mode = true;
-                        filesystem_load_directory(&app.filesystem, &app.browser);
+                        report_fs_result(
+                            filesystem_load_directory(&app.filesystem, &app.browser),
+                            "Directory open");
                         app.state = APP_STATE_BROWSER;
                         break;
-                    case 6: // Text Size (cycle 12 -> 16 -> 20 -> 24 -> 32)
+                    case 6: // Text Size (cycle the font's efficient sizes)
                         cycle_font_size(1);
                         settings_save();
                         break;
                     case 7: // Font (cycle through PAX built-in fonts)
-                        app.font_index = (app.font_index + 1) % EDITOR_FONT_COUNT;
+                        cycle_font(1);
                         settings_save();
                         break;
                     case 8: // Word Wrap (toggle, default on)
@@ -611,7 +731,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                         {
                             filesystem_enter_directory(&app.filesystem, selected->name);
                         }
-                        filesystem_load_directory(&app.filesystem, &app.browser);
+                        report_fs_result(
+                            filesystem_load_directory(&app.filesystem, &app.browser),
+                            "Directory open");
                     } 
                     else 
                     {
@@ -619,7 +741,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                         
                         if (app.filesystem.save_mode) 
                         {
-                            filesystem_save_file(&app.filesystem, &app.editor);
+                            report_fs_result(
+                                filesystem_save_file(&app.filesystem, &app.editor),
+                                "Save");
                             app.state = APP_STATE_EDITOR;
                         } 
                         else if (app.is_loading_encrypted) 
@@ -630,7 +754,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                         }
                         else 
                         {
-                            filesystem_load_file(&app.filesystem, &app.editor);
+                            report_fs_result(
+                                filesystem_load_file(&app.filesystem, &app.editor),
+                                "Load");
                             app.state = APP_STATE_EDITOR;
                         }
                     }
@@ -703,7 +829,9 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                     app.filesystem.file_offset = 0;
                     app.editor.file_offset = 0;
 
-                    filesystem_save_file(&app.filesystem, &app.editor);
+                    report_fs_result(
+                        filesystem_save_file(&app.filesystem, &app.editor),
+                        "Save");
                     
                     editor_set_filename(&app.editor, app.filesystem.active_file);
                     editor_update_status(&app.editor);
@@ -731,11 +859,19 @@ void app_handle_nav(uint32_t nav_key, uint32_t modifiers)
                     // Execute using the dynamically selected cipher!
                     if (app.is_saving_encrypted) 
                     {
-                        filesystem_save_encrypted(&app.filesystem, &app.editor, app.password_buffer, app.selected_cipher);
+                        report_fs_result(
+                            filesystem_save_encrypted(
+                                &app.filesystem, &app.editor,
+                                app.password_buffer, app.selected_cipher),
+                            "Encrypted save");
                     } 
                     else 
                     {
-                        filesystem_load_encrypted(&app.filesystem, &app.editor, app.password_buffer, app.selected_cipher);
+                        report_fs_result(
+                            filesystem_load_encrypted(
+                                &app.filesystem, &app.editor,
+                                app.password_buffer, app.selected_cipher),
+                            "Encrypted load");
                     }
 
                     secure_zero(app.password_buffer, sizeof(app.password_buffer));

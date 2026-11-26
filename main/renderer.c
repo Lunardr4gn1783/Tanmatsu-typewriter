@@ -8,10 +8,19 @@
 /* Shorthand for the active theme's colors */
 #define THEME (theme_get(app.theme_index))
 
+/* Header error color: stays legible regardless of the active theme. */
+#define HEADER_ERROR_COLOR 0xFFFF5050
+
 #include "bsp/display.h"
+#include "esp_err.h"
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "esp_lcd_mipi_dsi.h"
 #include "pax_gfx.h"
 #include "pax_text.h"
 #include "pax_fonts.h"
+
+static const char *TAG = "renderer";
 
 /* Display names for the selectable editor fonts (all built into PAX,
  * so zero extra flash). The pax_font_* symbols are macros, so the
@@ -45,10 +54,71 @@ const char *renderer_font_name(int index)
     return editor_font_names[index];
 }
 
+/* PAX only renders text through the fast integer-scaled bitmap blit
+ * when the requested size is an exact integer multiple of the font's
+ * native size; every other size falls back to the slow per-pixel shader
+ * path. Each selectable font therefore gets its own list of sizes,
+ * based on its native size (Sky Mono/Sky 9, Saira 18, Saira Cond 45,
+ * Marker 22). */
+static const int sky_mono_sizes[]   = {9, 18, 27, 36};
+static const int sky_sizes[]        = {9, 18, 27, 36};
+static const int saira_sizes[]      = {18, 36};
+static const int saira_cond_sizes[] = {45};
+static const int marker_sizes[]     = {22, 44};
+
+typedef struct
+{
+    const int *sizes;
+    int count;
+} font_size_list_t;
+
+static const font_size_list_t font_size_lists[EDITOR_FONT_COUNT] = {
+    {sky_mono_sizes,   sizeof(sky_mono_sizes) / sizeof(sky_mono_sizes[0])},
+    {sky_sizes,        sizeof(sky_sizes) / sizeof(sky_sizes[0])},
+    {saira_sizes,      sizeof(saira_sizes) / sizeof(saira_sizes[0])},
+    {saira_cond_sizes, sizeof(saira_cond_sizes) / sizeof(saira_cond_sizes[0])},
+    {marker_sizes,     sizeof(marker_sizes) / sizeof(marker_sizes[0])},
+};
+
+const int *renderer_font_sizes(int font_index, int *count)
+{
+    if (font_index < 0 || font_index >= EDITOR_FONT_COUNT)
+    {
+        font_index = 0;
+    }
+    if (count)
+    {
+        *count = font_size_lists[font_index].count;
+    }
+    return font_size_lists[font_index].sizes;
+}
+
+int renderer_snap_font_size(int font_index, int size)
+{
+    int count = 0;
+    const int *sizes = renderer_font_sizes(font_index, &count);
+
+    int best = sizes[0];
+    int best_dist = (size > best) ? (size - best) : (best - size);
+
+    for (int i = 1; i < count; i++)
+    {
+        int dist = (size > sizes[i]) ? (size - sizes[i]) : (sizes[i] - size);
+        if (dist < best_dist)
+        {
+            best = sizes[i];
+            best_dist = dist;
+        }
+    }
+
+    return best;
+}
+
 
 
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
 
 typedef struct
 {
@@ -67,6 +137,22 @@ typedef struct
 
     bool cursor_visible;
 
+    /* Microseconds of the last blink toggle; the cursor stays solid
+     * while the user is typing (see renderer_reset_blink). */
+    int64_t blink_last_us;
+
+    /* True when fb is the DSI framebuffer itself: presenting then
+     * flushes only the dirty rows to PSRAM instead of copying the
+     * whole frame through the blit engine. */
+    bool direct;
+
+    /* Dirty rectangle in logical (oriented) coordinates, as half-open
+     * ranges [x0,x1) x [y0,y1); empty when dirty_x1 <= dirty_x0. */
+    int dirty_x0;
+    int dirty_y0;
+    int dirty_x1;
+    int dirty_y1;
+
     /* Horizontal scroll offset for long lines (Nano-style) */
     int scroll_x;
     int scroll_line;
@@ -84,6 +170,13 @@ static renderer_t renderer;
  * cursor positioning and up/down navigation all read from this, so they
  * can never disagree about where a line ends. */
 static Layout editor_layout;
+
+/* Snapshot of the layout/cursor row actually painted by the last full
+ * editor draw. The fast REDRAW_LINE path compares against this so a
+ * deleted newline (or a wrap reflow) can never leave a stale row behind. */
+static Layout drawn_layout;
+static bool   drawn_layout_valid = false;
+static int    drawn_cursor_line  = 0;
 
 /* Cache: skip layout rebuild when editor content hasn't changed */
 static const char *layout_text_ptr  = NULL;
@@ -150,6 +243,39 @@ const Layout *renderer_layout(void)
     return &editor_layout;
 }
 
+/* Compare everything except the row the cursor currently occupies.
+ * A character inserted/deleted inside that row is safe for the fast
+ * path; a changed newline or wrap point anywhere else is not. */
+static bool layout_shape_matches(
+    const Layout *now,
+    const Layout *painted,
+    int skip_line)
+{
+    if (now->count != painted->count)
+    {
+        return false;
+    }
+
+    for (int i = 0; i < now->count; i++)
+    {
+        if (i == skip_line)
+        {
+            continue;
+        }
+
+        size_t now_len     = now->lines[i].end - now->lines[i].start;
+        size_t painted_len = painted->lines[i].end - painted->lines[i].start;
+
+        if (now_len != painted_len ||
+            now->lines[i].hard_break != painted->lines[i].hard_break)
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 /*----------------------------------------------------------*/
 /* Menu Setup */
 /*----------------------------------------------------------*/
@@ -181,12 +307,67 @@ static void menu_item_label(int index, char *buffer, size_t size)
 }
 
 /*----------------------------------------------------------*/
+/* Dirty tracking. All drawing goes through the r_* wrappers
+ * below so the renderer knows which logical region changed;
+ * only that region gets flushed to the display on present.
+ * (PAX's own dirty tracking can't be used here: it mixes logical
+ * and physical coordinates and its fast text path never marks.) */
+/*----------------------------------------------------------*/
+
+static void r_reset_dirty(void)
+{
+    renderer.dirty_x0 = renderer.display_w;
+    renderer.dirty_y0 = renderer.display_h;
+    renderer.dirty_x1 = -1;
+    renderer.dirty_y1 = -1;
+}
+
+/* Mark the logical rectangle [x0,x1) x [y0,y1) as changed. */
+static void r_mark(int x0, int y0, int x1, int y1)
+{
+    if (x0 < 0) x0 = 0;
+    if (y0 < 0) y0 = 0;
+    if (x1 > renderer.display_w) x1 = renderer.display_w;
+    if (y1 > renderer.display_h) y1 = renderer.display_h;
+    if (x0 >= x1 || y0 >= y1) return;
+
+    if (x0 < renderer.dirty_x0) renderer.dirty_x0 = x0;
+    if (y0 < renderer.dirty_y0) renderer.dirty_y0 = y0;
+    if (x1 > renderer.dirty_x1) renderer.dirty_x1 = x1;
+    if (y1 > renderer.dirty_y1) renderer.dirty_y1 = y1;
+}
+
+static void r_rect(pax_col_t color, float x, float y, float w, float h)
+{
+    pax_simple_rect(&renderer.fb, color, x, y, w, h);
+    r_mark((int) floorf(x), (int) floorf(y),
+           (int) ceilf(x + w), (int) ceilf(y + h));
+}
+
+static void r_text(
+    pax_col_t color, const pax_font_t *font, float size,
+    float x, float y, const char *text)
+{
+    /* pax_draw_text returns the size of what it drew, so the dirty
+     * marking costs nothing extra. Pad by one pixel because some
+     * glyphs slightly overshoot the reported box. */
+    pax_vec2f dims = pax_draw_text(&renderer.fb, color, font, size, x, y, text);
+
+    r_mark((int) floorf(x) - 1, (int) floorf(y) - 1,
+           (int) ceilf(x + dims.x) + 1, (int) ceilf(y + dims.y) + 1);
+}
+
+static void r_background(pax_col_t color)
+{
+    pax_background(&renderer.fb, color);
+    r_mark(0, 0, renderer.display_w, renderer.display_h);
+}
+
+/*----------------------------------------------------------*/
 
 static void renderer_clear(void)
 {
-    pax_background(
-        &renderer.fb,
-        THEME->bg);
+    r_background(THEME->bg);
 
     renderer.cursor_pos_valid = false;
 }
@@ -195,29 +376,64 @@ static void renderer_clear(void)
 
 static void renderer_present_internal(void)
 {
-    bsp_display_blit(
-        0,
-        0,
-        renderer.width,
-        renderer.height,
-        pax_buf_get_pixels(&renderer.fb));
+    esp_err_t res = ESP_OK;
+
+    if (renderer.dirty_x1 <= renderer.dirty_x0)
+    {
+        return; /* nothing changed on screen */
+    }
+
+    if (renderer.direct)
+    {
+        /* PAX_O_ROT_CW maps logical (x, y) to physical (width - y, x):
+         * the logical rect [lx0,lx1) x [ly0,ly1) becomes the physical
+         * region [W-ly1, W-ly0) x [lx0, lx1). bsp_display_blit then
+         * flushes exactly those rows from cache to PSRAM; the DSI
+         * scanout picks them up on the next frame. */
+        size_t px0 = renderer.width - (size_t) renderer.dirty_y1;
+        size_t px1 = renderer.width - (size_t) renderer.dirty_y0;
+        size_t py0 = (size_t) renderer.dirty_x0;
+        size_t py1 = (size_t) renderer.dirty_x1;
+
+        res = bsp_display_blit(
+            px0,
+            py0,
+            px1,
+            py1,
+            pax_buf_get_pixels(&renderer.fb));
+    }
+    else
+    {
+        /* Own back buffer: the blit engine has to copy, and external
+         * buffers must be handed over tightly packed, so push the
+         * full frame. */
+        res = bsp_display_blit(
+            0,
+            0,
+            renderer.width,
+            renderer.height,
+            pax_buf_get_pixels(&renderer.fb));
+    }
+
+    r_reset_dirty();
+
+    if (res != ESP_OK)
+    {
+        ESP_LOGW(TAG, "display blit failed: %s", esp_err_to_name(res));
+    }
 }
 
 /*----------------------------------------------------------*/
 
 static void draw_status_bar(const Editor *editor)
 {
-    pax_simple_rect(
-        &renderer.fb,
-        THEME->status_bg,
+    r_rect(THEME->status_bg,
         0,
         renderer.display_h - STATUS_BAR_HEIGHT - HELP_BAR_HEIGHT,
         renderer.display_w,
         STATUS_BAR_HEIGHT);
 
-    pax_draw_text(
-        &renderer.fb,
-        THEME->status_fg,
+    r_text(THEME->status_fg,
         active_font(),
         16,
         8,
@@ -286,15 +502,26 @@ static void draw_editor(const Editor *editor)
 
     int text_x = 5 - renderer.scroll_x;
 
-    // 1. Draw static UI Header (Non-editable)
-    pax_draw_text(
-        &renderer.fb,
-        THEME->accent,
+    // 1. Draw the header, including any transient error message
+    char header[96];
+    if (app.error_active)
+    {
+        snprintf(header, sizeof(header),
+                 "Typewriter v" APP_VERSION " - ERR: %.48s",
+                 app.error_msg);
+    }
+    else
+    {
+        snprintf(header, sizeof(header),
+                 "Typewriter v" APP_VERSION " - System Ready");
+    }
+
+    r_text(app.error_active ? HEADER_ERROR_COLOR : THEME->accent,
         active_font(),
         16,
         5,
         5,
-        "Tanmatsu Editor v" APP_VERSION " - System Ready");
+        header);
 
     // 2. Start the editable text area below the header
     int font_size = app.font_size;
@@ -306,6 +533,10 @@ static void draw_editor(const Editor *editor)
     const Layout *lay = renderer_layout();
 
     int cursor_line = layout_line_at(lay, editor->cursor);
+
+    drawn_layout       = *lay;
+    drawn_layout_valid = true;
+    drawn_cursor_line  = cursor_line;
 
     /* Scroll vertically so the cursor line stays on screen */
     int usable_h = renderer.display_h - HEADER_HEIGHT - STATUS_BAR_HEIGHT
@@ -366,18 +597,14 @@ static void draw_editor(const Editor *editor)
             int x1 = text_x + layout_measure(editor->text + start, hi_from);
             int x2 = text_x + layout_measure(editor->text + start, hi_to);
 
-            pax_simple_rect(
-                &renderer.fb,
-                THEME->highlight,
+            r_rect(THEME->highlight,
                 x1,
                 y,
                 x2 - x1,
                 line_spacing);
         }
 
-        pax_draw_text(
-            &renderer.fb,
-            THEME->fg,
+        r_text(THEME->fg,
             active_font(),
             font_size,
             text_x,
@@ -406,9 +633,7 @@ static void draw_editor(const Editor *editor)
     // Draw the cursor overlay
     if (cursor_found && renderer.cursor_visible)
     {
-        pax_simple_rect(
-            &renderer.fb,
-            THEME->fg,
+        r_rect(THEME->fg,
             cursor_x,
             cursor_y,
             CURSOR_WIDTH,
@@ -426,7 +651,9 @@ static void draw_editor(const Editor *editor)
 
 static void renderer_update_cursor_only(const Editor *editor)
 {
+    int old_scroll_x = renderer.scroll_x;
     renderer_compute_scroll(editor);
+    bool scroll_changed = (renderer.scroll_x != old_scroll_x);
 
     int font_size = app.font_size;
     int line_spacing = font_size + 2;
@@ -444,9 +671,17 @@ static void renderer_update_cursor_only(const Editor *editor)
     int visible_lines = usable_h / line_spacing;
     if (visible_lines < 1) visible_lines = 1;
 
-    if (cursor_line < renderer.scroll_line ||
-        cursor_line >= renderer.scroll_line + visible_lines)
+    if (scroll_changed ||
+        cursor_line < renderer.scroll_line ||
+        cursor_line >= renderer.scroll_line + visible_lines ||
+        !drawn_layout_valid ||
+        cursor_line != drawn_cursor_line ||
+        !layout_shape_matches(lay, &drawn_layout, cursor_line))
     {
+        /* Layout or cursor row changed: clear first, then repaint the
+         * whole editor. draw_editor() only paints surviving rows, so
+         * without the clear a deleted row keeps its old cursor pixels. */
+        renderer_clear();
         draw_editor(editor);
         return;
     }
@@ -466,11 +701,9 @@ static void renderer_update_cursor_only(const Editor *editor)
     line_buf[len] = '\0';
 
     /* Clear just this line's row */
-    pax_simple_rect(&renderer.fb, THEME->bg, 0, y, renderer.display_w, line_spacing);
+    r_rect(THEME->bg, 0, y, renderer.display_w, line_spacing);
 
-    pax_draw_text(
-        &renderer.fb,
-        THEME->fg,
+    r_text(THEME->fg,
         active_font(),
         font_size,
         text_x,
@@ -490,9 +723,7 @@ static void renderer_update_cursor_only(const Editor *editor)
 
     if (renderer.cursor_visible)
     {
-        pax_simple_rect(
-            &renderer.fb,
-            THEME->fg,
+        r_rect(THEME->fg,
             cursor_x,
             y,
             CURSOR_WIDTH,
@@ -506,15 +737,17 @@ static void renderer_update_cursor_only(const Editor *editor)
     {
         renderer.cursor_pos_valid = false;
     }
+
+    drawn_layout       = *lay;
+    drawn_layout_valid = true;
+    drawn_cursor_line  = cursor_line;
 }
 
 /*----------------------------------------------------------*/
 
 static void renderer_draw_menu(int menu_selected)
 {
-    pax_draw_text(
-        &renderer.fb,
-        THEME->fg,
+    r_text(THEME->fg,
         active_font(),
         16,
         5,
@@ -525,23 +758,23 @@ static void renderer_draw_menu(int menu_selected)
     {
         int y = 30 + i * MENU_ITEM_HEIGHT;
 
-        if (i == menu_selected)
-        {
-            pax_simple_rect(
-                &renderer.fb,
-                THEME->highlight,
-                5,
-                y,
-                220,
-                MENU_ITEM_HEIGHT - 2);
-        }
-
         char label[48];
         menu_item_label(i, label, sizeof(label));
 
-        pax_draw_text(
-            &renderer.fb,
-            THEME->fg,
+        /* Fit the highlight to the label instead of a fixed width */
+        int label_w =
+            (int) pax_text_size(active_font(), 16, label).x;
+
+        if (i == menu_selected)
+        {
+            r_rect(THEME->highlight,
+                5,
+                y,
+                label_w + 12,
+                MENU_ITEM_HEIGHT - 2);
+        }
+
+        r_text(THEME->fg,
             active_font(),
             16,
             10,
@@ -560,11 +793,9 @@ static void renderer_update_menu(int prev_selected, int new_selected)
 
     // Clear and redraw the old selection row (remove highlight)
     int old_y = 30 + prev_selected * MENU_ITEM_HEIGHT;
-    pax_simple_rect(&renderer.fb, THEME->bg, 0, old_y, renderer.display_w, MENU_ITEM_HEIGHT);
+    r_rect(THEME->bg, 0, old_y, renderer.display_w, MENU_ITEM_HEIGHT);
     menu_item_label(prev_selected, label, sizeof(label));
-    pax_draw_text(
-        &renderer.fb,
-        THEME->fg,
+    r_text(THEME->fg,
         active_font(),
         16,
         10,
@@ -573,18 +804,19 @@ static void renderer_update_menu(int prev_selected, int new_selected)
 
     // Clear and redraw the new selection row (add highlight)
     int new_y = 30 + new_selected * MENU_ITEM_HEIGHT;
-    pax_simple_rect(&renderer.fb, THEME->bg, 0, new_y, renderer.display_w, MENU_ITEM_HEIGHT);
-    pax_simple_rect(
-        &renderer.fb,
-        THEME->highlight,
+    r_rect(THEME->bg, 0, new_y, renderer.display_w, MENU_ITEM_HEIGHT);
+    menu_item_label(new_selected, label, sizeof(label));
+
+    /* Fit the highlight to the label instead of a fixed width */
+    int new_label_w =
+        (int) pax_text_size(active_font(), 16, label).x;
+
+    r_rect(THEME->highlight,
         5,
         new_y,
-        220,
+        new_label_w + 12,
         MENU_ITEM_HEIGHT - 2);
-    menu_item_label(new_selected, label, sizeof(label));
-    pax_draw_text(
-        &renderer.fb,
-        THEME->fg,
+    r_text(THEME->fg,
         active_font(),
         16,
         10,
@@ -596,26 +828,20 @@ static void renderer_update_menu(int prev_selected, int new_selected)
 
 static void draw_browser(const Browser *browser, const Filesystem *fs)
 {
-    pax_simple_rect(
-        &renderer.fb,
-        THEME->header_bg,
+    r_rect(THEME->header_bg,
         0,
         0,
         renderer.display_w,
         HEADER_HEIGHT);
 
-    pax_draw_text(
-        &renderer.fb,
-        THEME->fg,
+    r_text(THEME->fg,
         active_font(),
         16,
         5,
         5,
         "File Browser");
 
-    pax_draw_text(
-        &renderer.fb,
-        THEME->dim,
+    r_text(THEME->dim,
         active_font(),
         16,
         5,
@@ -646,9 +872,7 @@ static void draw_browser(const Browser *browser, const Filesystem *fs)
         if (idx == browser->selected)
             bg = THEME->highlight;
 
-        pax_simple_rect(
-            &renderer.fb,
-            bg,
+        r_rect(bg,
             0,
             y,
             renderer.display_w - 10,
@@ -665,9 +889,7 @@ static void draw_browser(const Browser *browser, const Filesystem *fs)
                 : "[FILE]",
             browser->entries[idx].name);
 
-        pax_draw_text(
-            &renderer.fb,
-            THEME->fg,
+        r_text(THEME->fg,
             active_font(),
             16,
             10,
@@ -701,7 +923,7 @@ static void renderer_update_browser(
     {
         int y = HEADER_HEIGHT + old_row * MENU_ITEM_HEIGHT;
         pax_col_t bg = (old_row & 1) ? THEME->row2 : THEME->row1;
-        pax_simple_rect(&renderer.fb, bg, 0, y, renderer.display_w - 10, MENU_ITEM_HEIGHT);
+        r_rect(bg, 0, y, renderer.display_w - 10, MENU_ITEM_HEIGHT);
 
         int idx = old_row + browser->scroll;
         if (idx < browser->count)
@@ -710,7 +932,7 @@ static void renderer_update_browser(
             snprintf(text, sizeof(text), "%s %s",
                 browser->entries[idx].is_directory ? "[DIR ]" : "[FILE]",
                 browser->entries[idx].name);
-            pax_draw_text(&renderer.fb, THEME->fg, active_font(), 16, 10, y + 2, text);
+            r_text(THEME->fg, active_font(), 16, 10, y + 2, text);
         }
     }
 
@@ -719,7 +941,7 @@ static void renderer_update_browser(
     if (new_row >= 0 && new_row < visible)
     {
         int y = HEADER_HEIGHT + new_row * MENU_ITEM_HEIGHT;
-        pax_simple_rect(&renderer.fb, THEME->highlight, 0, y, renderer.display_w - 10, MENU_ITEM_HEIGHT);
+        r_rect(THEME->highlight, 0, y, renderer.display_w - 10, MENU_ITEM_HEIGHT);
 
         int idx = new_row + browser->scroll;
         if (idx < browser->count)
@@ -728,7 +950,7 @@ static void renderer_update_browser(
             snprintf(text, sizeof(text), "%s %s",
                 browser->entries[idx].is_directory ? "[DIR ]" : "[FILE]",
                 browser->entries[idx].name);
-            pax_draw_text(&renderer.fb, THEME->fg, active_font(), 16, 10, y + 2, text);
+            r_text(THEME->fg, active_font(), 16, 10, y + 2, text);
         }
     }
 }
@@ -745,12 +967,11 @@ static void draw_save_as(const AppContext *context)
     int box_h = 70;
     int box_x = (renderer.display_w - box_w) / 2;
     int box_y = (renderer.display_h - box_h) / 2;
-    pax_simple_rect(&renderer.fb, THEME->accent, box_x - 2, box_y - 2, box_w + 4, box_h + 4);
-    pax_simple_rect(&renderer.fb, THEME->bg, box_x, box_y, box_w, box_h);
+    r_rect(THEME->accent, box_x - 2, box_y - 2, box_w + 4, box_h + 4);
+    r_rect(THEME->bg, box_x, box_y, box_w, box_h);
 
     // Draw the title
-    pax_draw_text(
-        &renderer.fb, THEME->fg, active_font(), 16, box_x + 10, box_y + 10, 
+    r_text(THEME->fg, active_font(), 16, box_x + 10, box_y + 10, 
         "Enter new filename:");
 
     // Draw the typed text with a blinking underscore cursor
@@ -760,8 +981,7 @@ static void draw_save_as(const AppContext *context)
         context->prompt_buffer, 
         renderer.cursor_visible ? "_" : " ");
         
-    pax_draw_text(
-        &renderer.fb, THEME->fg, active_font(), 16, box_x + 10, box_y + 35, 
+    r_text(THEME->fg, active_font(), 16, box_x + 10, box_y + 35, 
         input_display);
 }
 
@@ -778,11 +998,10 @@ static void draw_crypto_menu(const AppContext *context)
     int box_y = (renderer.display_h - box_h) / 2;
 
     // Purple border for crypto selection
-    pax_simple_rect(&renderer.fb, 0xFF800080, box_x - 2, box_y - 2, box_w + 4, box_h + 4);
-    pax_simple_rect(&renderer.fb, THEME->bg, box_x, box_y, box_w, box_h);
+    r_rect(0xFF800080, box_x - 2, box_y - 2, box_w + 4, box_h + 4);
+    r_rect(THEME->bg, box_x, box_y, box_w, box_h);
 
-    pax_draw_text(
-        &renderer.fb, THEME->fg, active_font(), 16, box_x + 10, box_y + 10, 
+    r_text(THEME->fg, active_font(), 16, box_x + 10, box_y + 10, 
         "Select Cipher Method:");
 
     for (int i = 0; i < CRYPTO_METHOD_COUNT; i++)
@@ -791,12 +1010,11 @@ static void draw_crypto_menu(const AppContext *context)
 
         if (i == context->selected_cipher)
         {
-            pax_simple_rect(&renderer.fb, THEME->highlight, box_x + 5, item_y, box_w - 10, MENU_ITEM_HEIGHT - 2);
+            r_rect(THEME->highlight, box_x + 5, item_y, box_w - 10, MENU_ITEM_HEIGHT - 2);
         }
 
         // Fetch the name dynamically from our crypto module
-        pax_draw_text(
-            &renderer.fb, THEME->fg, active_font(), 16, box_x + 10, item_y + 2, 
+        r_text(THEME->fg, active_font(), 16, box_x + 10, item_y + 2, 
             crypto_method_name((CryptoMethod)i));
     }
 }
@@ -814,12 +1032,11 @@ static void draw_password(const AppContext *context)
     int box_y = (renderer.display_h - box_h) / 2;
 
     // Red border indicates security action
-    pax_simple_rect(&renderer.fb, COLOR_RED, box_x - 2, box_y - 2, box_w + 4, box_h + 4);
-    pax_simple_rect(&renderer.fb, THEME->bg, box_x, box_y, box_w, box_h);
+    r_rect(COLOR_RED, box_x - 2, box_y - 2, box_w + 4, box_h + 4);
+    r_rect(THEME->bg, box_x, box_y, box_w, box_h);
 
     const char *title = context->is_saving_encrypted ? "Set Password to Encrypt:" : "Enter Password to Decrypt:";
-    pax_draw_text(
-        &renderer.fb, THEME->fg, active_font(), 16, box_x + 10, box_y + 10, 
+    r_text(THEME->fg, active_font(), 16, box_x + 10, box_y + 10, 
         title);
 
     // Generate masked string
@@ -836,8 +1053,7 @@ static void draw_password(const AppContext *context)
         masked_display + i, sizeof(masked_display) - i, "%s", 
         renderer.cursor_visible ? "_" : " ");
         
-    pax_draw_text(
-        &renderer.fb, THEME->fg, active_font(), 16, box_x + 10, box_y + 35, 
+    r_text(THEME->fg, active_font(), 16, box_x + 10, box_y + 35, 
         masked_display);
 }
 
@@ -919,11 +1135,11 @@ static void md_word(
     {
         if (code)
         {
-            pax_simple_rect(&renderer.fb, THEME->highlight,
+            r_rect(THEME->highlight,
                             *x - 1, *y, w + 2, size + 2);
         }
 
-        pax_draw_text(&renderer.fb, color, active_font(), size, *x, *y, buf);
+        r_text(color, active_font(), size, *x, *y, buf);
     }
 
     *x += w + size / 3;
@@ -1042,9 +1258,9 @@ static void draw_md_preview(const Editor *editor)
         {
             if (y + base >= 0 && y <= bottom)
             {
-                pax_simple_rect(&renderer.fb, THEME->highlight,
+                r_rect(THEME->highlight,
                                 4, y - 1, renderer.display_w - 8, base + 4);
-                pax_draw_text(&renderer.fb, THEME->fg, pax_font_sky_mono,
+                r_text(THEME->fg, pax_font_sky_mono,
                               base, 8, y, raw);
             }
             y += base + 4;
@@ -1090,7 +1306,7 @@ static void draw_md_preview(const Editor *editor)
             {
                 for (int b = 0; b < depth; b++)
                 {
-                    pax_simple_rect(&renderer.fb, THEME->dim,
+                    r_rect(THEME->dim,
                                     5 + b * 8, text_y, 3, y - text_y - 2);
                 }
             }
@@ -1117,7 +1333,7 @@ static void draw_md_preview(const Editor *editor)
         {
             if (y + base >= 0 && y <= bottom)
             {
-                pax_draw_text(&renderer.fb, THEME->fg, pax_font_sky_mono,
+                r_text(THEME->fg, pax_font_sky_mono,
                               base, 5 + indent_extra, y, ln);
             }
             y += base + 4;
@@ -1131,7 +1347,7 @@ static void draw_md_preview(const Editor *editor)
             int bx = 8 + indent_extra;
             if (y + base >= 0 && y <= bottom)
             {
-                pax_simple_rect(&renderer.fb, THEME->fg,
+                r_rect(THEME->fg,
                                 bx, y + base / 2 - 1, 4, 4);
             }
             size_t sl = md_strip_links(ln + 2, ll - 2, line, sizeof(line));
@@ -1167,9 +1383,7 @@ static void draw_help_bar(const AppContext *context)
 {
     int bar_y = renderer.display_h - HELP_BAR_HEIGHT;
 
-    pax_simple_rect(
-        &renderer.fb,
-        THEME->header_bg,
+    r_rect(THEME->header_bg,
         0,
         bar_y,
         renderer.display_w,
@@ -1203,9 +1417,7 @@ static void draw_help_bar(const AppContext *context)
             break;
     }
 
-    pax_draw_text(
-        &renderer.fb,
-        THEME->fg,
+    r_text(THEME->fg,
         active_font(),
         16,
         8,
@@ -1240,11 +1452,28 @@ bool renderer_init(void)
             break;
     }
 
+    /* Draw straight into the DSI framebuffer when possible: a present
+     * then flushes only the changed rows from cache instead of copying
+     * the whole frame. Note that bsp_display_get_framebuffer() is
+     * broken in BSP 2.0.3 (it forwards buffer index 0 as the buffer
+     * *count*, which IDF rejects), so fetch frame buffer 0 through the
+     * panel handle instead. */
+    uint8_t *fb_mem = NULL;
+    if (bsp_display_get_framebuffer(&fb_mem) != ESP_OK || fb_mem == NULL)
+    {
+        esp_lcd_panel_handle_t panel = NULL;
+        if (bsp_display_get_panel(&panel) == ESP_OK && panel != NULL)
+        {
+            esp_lcd_dpi_panel_get_frame_buffer(panel, 1, (void *) &fb_mem);
+        }
+    }
+    renderer.direct = (fb_mem != NULL);
+
     if (!pax_buf_init(
             &renderer.fb,
-            NULL,
-            renderer.width,
-            renderer.height,
+            fb_mem,
+            (int) renderer.width,
+            (int) renderer.height,
             type))
     {
         return false;
@@ -1264,16 +1493,45 @@ bool renderer_init(void)
 
     renderer.cursor_visible = true;
     renderer.cursor_pos_valid = false;
+    renderer.blink_last_us = esp_timer_get_time();
+    r_reset_dirty();
+
+    ESP_LOGI(
+        TAG,
+        "renderer: %dx%d %s, %s",
+        (int) renderer.display_w,
+        (int) renderer.display_h,
+        renderer.direct ? "direct framebuffer" : "own buffer",
+        (renderer.color == BSP_DISPLAY_COLOR_FORMAT_16_565RGB) ? "RGB565" : "RGB888");
 
     return true;
 }
 
 /*----------------------------------------------------------*/
 
-void renderer_cursor_blink(void)
+/* Blink tick: call frequently (e.g. once per main loop iteration).
+ * Returns true when the cursor visibility toggled and the caller
+ * should request a cursor redraw. */
+bool renderer_cursor_blink(void)
 {
-    renderer.cursor_visible =
-        !renderer.cursor_visible;
+    int64_t now = esp_timer_get_time();
+    if (now - renderer.blink_last_us < (int64_t) CURSOR_BLINK_MS * 1000)
+    {
+        return false;
+    }
+
+    renderer.blink_last_us = now;
+    renderer.cursor_visible = !renderer.cursor_visible;
+    return true;
+}
+
+/* Make the cursor solid and restart the blink timer. Called whenever
+ * the user types or navigates, so the cursor doesn't blink while the
+ * user is actively working. */
+static void renderer_reset_blink(void)
+{
+    renderer.blink_last_us = esp_timer_get_time();
+    renderer.cursor_visible = true;
 }
 
 /*----------------------------------------------------------*/
@@ -1289,16 +1547,38 @@ static void renderer_blink_cursor(void)
     int h = app.font_size;
 
     /* Erase the old cursor */
-    pax_simple_rect(&renderer.fb, THEME->bg, x, y, CURSOR_WIDTH, h);
+    r_rect(THEME->bg, x, y, CURSOR_WIDTH, h);
 
     /* Draw the new cursor if visible */
     if (renderer.cursor_visible)
     {
-        pax_simple_rect(&renderer.fb, THEME->fg, x, y, CURSOR_WIDTH, h);
+        r_rect(THEME->fg, x, y, CURSOR_WIDTH, h);
     }
 }
 
 /*----------------------------------------------------------*/
+
+/* Present whatever the draw pass dirtied and close out the request. */
+static void renderer_finish(AppContext *context, int64_t t_start)
+{
+    int dirty_w = renderer.dirty_x1 - renderer.dirty_x0;
+    int dirty_h = renderer.dirty_y1 - renderer.dirty_y0;
+
+    int64_t t_draw_end = esp_timer_get_time();
+    renderer_present_internal();
+    int64_t t_end = esp_timer_get_time();
+
+    ESP_LOGD(
+        TAG,
+        "redraw %d: draw %lld us, present %lld us, dirty %dx%d px",
+        (int) context->redraw_request,
+        (long long) (t_draw_end - t_start),
+        (long long) (t_end - t_draw_end),
+        dirty_w,
+        dirty_h);
+
+    context->redraw_request = REDRAW_NONE;
+}
 
 void renderer_render(AppContext *context)
 {
@@ -1307,23 +1587,22 @@ void renderer_render(AppContext *context)
         return;
     }
 
+    int64_t t_start = esp_timer_get_time();
+
     // --- FAST PATH: Cursor Blink Only (no text change) ---
     if (context->redraw_request == REDRAW_CURSOR && context->state == APP_STATE_EDITOR)
     {
         renderer_blink_cursor();
-        renderer_present_internal();
-        
-        context->redraw_request = REDRAW_NONE;
+        renderer_finish(context, t_start);
         return;
     }
 
     // --- FAST PATH: Line Changed ---
     if (context->redraw_request == REDRAW_LINE && context->state == APP_STATE_EDITOR)
     {
+        renderer_reset_blink();
         renderer_update_cursor_only(&context->editor);
-        renderer_present_internal();
-        
-        context->redraw_request = REDRAW_NONE;
+        renderer_finish(context, t_start);
         return;
     }
 
@@ -1331,9 +1610,7 @@ void renderer_render(AppContext *context)
     if (context->redraw_request == REDRAW_MENU && context->state == APP_STATE_MENU)
     {
         renderer_update_menu(context->prev_menu_selected, context->menu_selected);
-        renderer_present_internal();
-        
-        context->redraw_request = REDRAW_NONE;
+        renderer_finish(context, t_start);
         return;
     }
 
@@ -1341,13 +1618,20 @@ void renderer_render(AppContext *context)
     if (context->redraw_request == REDRAW_BROWSER && context->state == APP_STATE_BROWSER)
     {
         renderer_update_browser(&context->browser, &context->filesystem, context->prev_browser_selected, context->prev_browser_scroll);
-        renderer_present_internal();
-        
-        context->redraw_request = REDRAW_NONE;
+        renderer_finish(context, t_start);
         return;
     }
 
     // --- FULL PATH: Standard Redraw ---
+
+    /* Real content changes restart the blink timer (solid cursor);
+     * a REDRAW_CURSOR that fell through to here (prompt popups) must
+     * not, or the cursor would never blink. */
+    if (context->redraw_request == REDRAW_FULL)
+    {
+        renderer_reset_blink();
+    }
+
     renderer_clear();
 
     switch (context->state)
@@ -1383,8 +1667,5 @@ void renderer_render(AppContext *context)
 
     draw_help_bar(context);
 
-    renderer_present_internal();
-    
-    // Clear the flag when done
-    context->redraw_request = REDRAW_NONE; 
+    renderer_finish(context, t_start);
 }

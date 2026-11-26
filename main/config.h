@@ -7,8 +7,8 @@
     Application
 =========================================================================*/
 
-#define APP_NAME                "Tanmatsu Editor"
-#define APP_VERSION             "3.0.1"
+#define APP_NAME                "Typewriter"
+#define APP_VERSION             "4.0.0"
 
 /*=========================================================================
     Storage

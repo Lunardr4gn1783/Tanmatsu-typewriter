@@ -79,6 +79,10 @@ typedef struct
 
     RedrawType redraw_request;
 
+    /* Transient header error (unrecognized key, save/load failure, ...) */
+    char error_msg[64];
+    bool error_active;
+
     CryptoMethod selected_cipher;
 
 } AppContext;
@@ -86,6 +90,12 @@ typedef struct
 extern AppContext app;
 
 void app_init(void);
+
+/* Header error helpers. app_error_tick() returns true when a visible
+ * error has just expired, so the caller can force a full redraw. */
+void app_set_error(const char *fmt, ...);
+void app_clear_error(void);
+bool app_error_tick(void);
 
 void app_handle_char(char key);
 

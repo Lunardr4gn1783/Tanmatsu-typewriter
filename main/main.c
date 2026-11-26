@@ -20,7 +20,7 @@ void app_main(void)
 
     // 2. Display Init
     const bsp_configuration_t bsp_config = {
-        .display = {.requested_color_format = BSP_DISPLAY_COLOR_FORMAT_24_888RGB, .num_fbs = 1}
+        .display = {.requested_color_format = BSP_DISPLAY_COLOR_FORMAT_16_565RGB, .num_fbs = 1}
     };
     bsp_device_initialize(&bsp_config);
 
@@ -44,10 +44,27 @@ void app_main(void)
         // Drain the queue and update state flags
         input_process();
 
+        // A timed header error expiring is itself worth a full redraw
+        if (app_error_tick())
+        {
+            app.redraw_request = REDRAW_FULL;
+        }
+
         // If a state change requested a redraw, push the frame
         if (app.redraw_request != REDRAW_NONE) 
         {
             renderer_render(&app);
+        }
+
+        // Cursor blink: toggle every CURSOR_BLINK_MS and ask for a
+        // redraw in the states that show a blinking cursor
+        if (renderer_cursor_blink() &&
+            app.redraw_request == REDRAW_NONE &&
+            (app.state == APP_STATE_EDITOR ||
+             app.state == APP_STATE_SAVE_AS ||
+             app.state == APP_STATE_PASSWORD))
+        {
+            app.redraw_request = REDRAW_CURSOR;
         }
     }
 }
